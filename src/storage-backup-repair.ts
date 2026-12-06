@@ -137,8 +137,10 @@ export function quickCheckVerdict(path: string): { ok: boolean; detail: string; 
         const rows = db.prepare("PRAGMA quick_check").all() as Array<Record<string, unknown>>;
         const detail = rows.map((r) => String(r.quick_check ?? "")).join(" ").trim();
         // A healthy db returns the single row `ok`; a corrupt one returns
-        // one error row per broken structure (never `ok`).
-        return { ok: detail === "" || detail === "ok", detail, corrupt: false };
+        // one error row per broken structure (never `ok`) — those rows ARE
+        // corruption evidence, unlike a bare inspection failure (#8368).
+        const ok = detail === "" || detail === "ok";
+        return { ok, detail, corrupt: !ok };
     } catch (err) {
         const m = String((err as Error)?.message ?? err);
         const c = String((err as { code?: unknown })?.code ?? "").toUpperCase();
@@ -903,6 +905,14 @@ export async function runStorageRepairCommand(opts: { from?: string; dir?: strin
     const current = quickCheckVerdict(dbPath);
     if (current.ok) {
         return fail(`the current index.db PASSES quick_check — nothing to repair; refusing to replace a healthy index with a backup that may be older. To roll back to a backup deliberately: stop bili, rename index.db{,-wal,-shm} aside by hand, then put the backup in place`);
+    }
+    // #8368: an inspection that FAILS without corruption evidence (a lock
+    // held by another connection, an access error) proves nothing about
+    // the index's health — quarantining it would discard newer sessions
+    // for an older backup. Refuse before touching anything; only proven
+    // corruption (integrity rows, corruption-shaped errors) may repair.
+    if (!current.corrupt) {
+        return fail(`refused: quick_check could not inspect the current index.db (${current.detail}) and found no evidence of corruption — a lock or access failure does not prove the index is corrupt, so nothing was quarantined or replaced. Resolve the lock/access problem first (stop whatever holds the database open), then re-run`);
     }
     if (opts.from) return repairWithBackup(dir, dbPath, opts.from, !!opts.json, ts);
     return salvageNoBackup(dir, dbPath, !!opts.json, ts);

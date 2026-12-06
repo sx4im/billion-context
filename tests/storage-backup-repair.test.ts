@@ -377,6 +377,42 @@ test("repair refuses to swap a HEALTHY index for a backup (rollback-by-typo guar
     }
 });
 
+test("repair refuses a LOCKED healthy index: a non-corruption inspection failure is not corruption (#8368)", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    let writer: { prepare(sql: string): { run(...a: unknown[]): unknown }; exec(sql: string): void; close(): void } | undefined;
+    try {
+        const dbPath = buildSeedDb(dir);
+        const bak = await runStorageBackupCommand({ dir, json: true });
+        assert.equal(bak.code, 0, bak.text);
+        const backupPath = (JSON.parse(bak.text) as { backup: string }).backup;
+        // A second connection holding an EXCLUSIVE lock: quick_check cannot
+        // read the healthy index, but that proves nothing about corruption.
+        const { DatabaseSync } = (await import("node:sqlite")) as unknown as { DatabaseSync: new (p: string) => NonNullable<typeof writer> };
+        writer = new DatabaseSync(dbPath);
+        writer.prepare("INSERT INTO sessions (session_id, protocol, status, created_at, updated_at, meta_json, stats_json) VALUES (?, 'openai', 'active', 1, 1, '{}', '{}')").run("newer-than-backup");
+        writer.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE");
+        const verdict = quickCheckVerdict(dbPath);
+        assert.equal(verdict.ok, false, `locked index must fail inspection: ${verdict.detail}`);
+        assert.equal(verdict.corrupt, false, `a lock is not corruption evidence: ${verdict.detail}`);
+        const r = await runStorageRepairCommand({ dir, from: backupPath });
+        assert.equal(r.code, 1, r.text);
+        assert.match(r.text, /no evidence of corruption/);
+        assert.ok(listQuarantined(dir).length === 0, "nothing was quarantined");
+        writer.exec("COMMIT");
+        writer.close();
+        writer = undefined;
+        const after = quickCheckVerdict(dbPath);
+        assert.equal(after.ok, true, `the healthy index must be untouched: ${after.detail}`);
+    } finally {
+        try {
+            writer?.close();
+        } catch {
+            /* already closed */
+        }
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("repair (no --from): salvage extracts what survived into a fresh schema", { skip: SKIP_NO_ENGINE }, async () => {
     const dir = tmpDir();
     try {
